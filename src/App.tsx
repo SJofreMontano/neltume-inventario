@@ -6,14 +6,18 @@ import {
   CalendarClock,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Info,
+  LayoutGrid,
+  List,
   Minus,
   Play,
   Plus,
   Trash2,
-  Undo2,
-  User,
+  UserCheck,
+  Users,
   X,
 } from 'lucide-react'
 import type { CatalogItem, FilterType, Reservation, ToastMessage, ToastType } from './types'
@@ -63,14 +67,40 @@ function saveGroupMap(map: Record<string, string>) {
   }
 }
 
+const OWNER_SEPARATOR = ' | Encargado: '
+
+function encodeOwnerInfo(manager: string, userGroup: string): string {
+  return `${userGroup.trim()}${OWNER_SEPARATOR}${manager.trim()}`
+}
+
+function parseOwnerInfo(owner?: string): { manager: string; userGroup: string } {
+  if (!owner) return { manager: '', userGroup: '' }
+  const idx = owner.indexOf(OWNER_SEPARATOR)
+  if (idx === -1) {
+    return { manager: '', userGroup: owner.trim() }
+  }
+  return {
+    userGroup: owner.slice(0, idx).trim(),
+    manager: owner.slice(idx + OWNER_SEPARATOR.length).trim(),
+  }
+}
+
+// Límites fijos de paginación por formato de vista
+const LIST_ITEMS_PER_PAGE = 8
+const GRID_ITEMS_PER_PAGE = 4
+
 export default function App() {
   const [catalog, setCatalog] = useState<CatalogItem[]>(DEFAULT_CATALOG)
   const [reservations, setReservations] = useState<Reservation[]>([])
   const [groupMap, setGroupMap] = useState<Record<string, string>>(() => loadGroupMap())
   const [activeFilter, setActiveFilter] = useState<FilterType>('todas')
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
+  const [currentPage, setCurrentPage] = useState<number>(1)
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  )
   const [isReserveOpen, setIsReserveOpen] = useState(false)
   const [isSummaryOpen, setIsSummaryOpen] = useState(false)
-  const [undoStack, setUndoStack] = useState<Reservation[][]>([])
 
   // Campos del formulario de reserva (disposición en 2 pasos)
   const [rows, setRows] = useState<ReservationRow[]>([
@@ -78,7 +108,8 @@ export default function App() {
   ])
   const [startTime, setStartTime] = useState<string>('10:00')
   const [endTime, setEndTime] = useState<string>('12:00')
-  const [owner, setOwner] = useState<string>('')
+  const [manager, setManager] = useState<string>('')
+  const [userGroup, setUserGroup] = useState<string>('')
 
   // Toast
   const [toast, setToast] = useState<ToastMessage | null>(null)
@@ -95,6 +126,14 @@ export default function App() {
       }
     }
     init()
+  }, [])
+
+  useEffect(() => {
+    function handleResize() {
+      setViewportWidth(window.innerWidth)
+    }
+    window.addEventListener('resize', handleResize)
+    return () => window.removeEventListener('resize', handleResize)
   }, [])
 
   function showToast(message: string, type: ToastType = 'info') {
@@ -117,19 +156,6 @@ export default function App() {
       .reduce((acc, r) => acc + r.qty, 0)
     const disponible = Math.max(0, cat.total - reservado - enUso)
     return { total: cat.total, disponible, reservado, enUso }
-  }
-
-  function pushUndoSnapshot(current: Reservation[]) {
-    setUndoStack((prev) => [...prev.slice(-14), current.map((r) => ({ ...r }))])
-  }
-
-  function handleUndo() {
-    if (undoStack.length === 0) return
-    const previous = undoStack[undoStack.length - 1]
-    setUndoStack((prev) => prev.slice(0, -1))
-    setReservations(previous)
-    saveLocalReservations(previous)
-    showToast('Último cambio deshecho', 'info')
   }
 
   function updateRowItem(rowId: string, newItemId: string) {
@@ -184,6 +210,14 @@ export default function App() {
       showToast('La hora de término debe ser mayor a la de inicio', 'error')
       return
     }
+    if (!manager.trim()) {
+      showToast('Ingresa el nombre del encargado', 'error')
+      return
+    }
+    if (!userGroup.trim()) {
+      showToast('Ingresa el usuario o grupo que utilizará los artículos', 'error')
+      return
+    }
 
     const totalsByItem = new Map<string, number>()
     for (const row of rows) {
@@ -208,6 +242,7 @@ export default function App() {
     }
 
     try {
+      const encodedOwner = encodeOwnerInfo(manager, userGroup)
       const createdList: Reservation[] = []
       for (const [itemId, totalQty] of totalsByItem.entries()) {
         const created = await createReservation({
@@ -215,7 +250,7 @@ export default function App() {
           qty: totalQty,
           startTime,
           endTime,
-          owner: owner.trim(),
+          owner: encodedOwner,
         })
         createdList.push(created)
       }
@@ -230,13 +265,14 @@ export default function App() {
         saveGroupMap(nextGroupMap)
       }
 
-      pushUndoSnapshot(reservations)
       const next = [...createdList.reverse(), ...reservations]
       setReservations(next)
       saveLocalReservations(next)
+      setCurrentPage(1)
 
       setRows([{ rowId: `row-${Date.now()}`, itemId: '', qty: 1 }])
-      setOwner('')
+      setManager('')
+      setUserGroup('')
       setIsReserveOpen(false)
 
       if (createdList.length === 1) {
@@ -257,7 +293,6 @@ export default function App() {
   async function handleMarkGroupAsInUse(group: ReservationGroup) {
     try {
       await Promise.all(group.entries.map((r) => updateReservationStatus(r.id, 'enUso')))
-      pushUndoSnapshot(reservations)
       const targetIds = new Set(group.entries.map((r) => r.id))
       const next = reservations.map((r) =>
         targetIds.has(r.id) ? { ...r, status: 'enUso' as const } : r
@@ -279,7 +314,6 @@ export default function App() {
   async function handleReturnGroupToAvailable(group: ReservationGroup) {
     try {
       await Promise.all(group.entries.map((r) => returnReservation(r.id)))
-      pushUndoSnapshot(reservations)
       const targetIds = new Set(group.entries.map((r) => r.id))
       const next = reservations.filter((r) => !targetIds.has(r.id))
       setReservations(next)
@@ -346,6 +380,23 @@ export default function App() {
   const filteredReservations = groupedReservations.filter((g) =>
     activeFilter === 'todas' ? true : g.status === activeFilter
   )
+
+  const isDesktop = viewportWidth >= 1024
+  const effectiveViewMode = isDesktop ? viewMode : 'grid'
+  const itemsPerPage =
+    effectiveViewMode === 'list' ? LIST_ITEMS_PER_PAGE : GRID_ITEMS_PER_PAGE
+  const totalPages = Math.max(1, Math.ceil(filteredReservations.length / itemsPerPage))
+  const safePage = Math.min(currentPage, totalPages)
+  const paginatedReservations = filteredReservations.slice(
+    (safePage - 1) * itemsPerPage,
+    safePage * itemsPerPage
+  )
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages)
+    }
+  }, [currentPage, totalPages])
 
   const selectableCatalogCount = catalog.filter((c) => getItemStats(c.id).disponible > 0).length
   const canAddMoreRows = rows.length < selectableCatalogCount
@@ -589,10 +640,10 @@ export default function App() {
                     </button>
                   </div>
 
-                  {/* Paso 2 (Derecha): Horario, responsable y acciones */}
+                  {/* Paso 2 (Derecha): Horario, encargado, usuario/grupo y acciones */}
                   <div className="lg:col-span-5 bg-[#264032]/55 rounded-2xl p-4 space-y-3.5">
                     <span className="font-display block text-[11px] font-bold text-[#b9d72b] uppercase tracking-[0.1em]">
-                      2. Horario y responsable
+                      2. Horario y responsables
                     </span>
 
                     <div>
@@ -619,25 +670,44 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div>
-                      <label
-                        htmlFor="ownerInput"
-                        className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-white/70 mb-1"
-                      >
-                        Responsable o grupo{' '}
-                        <span className="font-normal text-white/45 normal-case tracking-normal">
-                          (opcional)
-                        </span>
-                      </label>
-                      <input
-                        id="ownerInput"
-                        type="text"
-                        maxLength={48}
-                        value={owner}
-                        onChange={(e) => setOwner(e.target.value)}
-                        placeholder="Ej: Grupo Sendero, Guía Juan..."
-                        className="w-full bg-[#264032] border border-white/20 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50 focus:border-[#b9d72b]"
-                      />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="managerInput"
+                          className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-white/70 mb-1"
+                        >
+                          Nombre del encargado <span className="text-[#b9d72b]">*</span>
+                        </label>
+                        <input
+                          id="managerInput"
+                          type="text"
+                          required
+                          maxLength={48}
+                          value={manager}
+                          onChange={(e) => setManager(e.target.value)}
+                          placeholder="Ej: Guía Juan Pérez"
+                          className="w-full bg-[#264032] border border-white/20 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50 focus:border-[#b9d72b]"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="userGroupInput"
+                          className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-white/70 mb-1"
+                        >
+                          Usuario o grupo <span className="text-[#b9d72b]">*</span>
+                        </label>
+                        <input
+                          id="userGroupInput"
+                          type="text"
+                          required
+                          maxLength={48}
+                          value={userGroup}
+                          onChange={(e) => setUserGroup(e.target.value)}
+                          placeholder="Ej: Grupo Sendero, Familia Rojas"
+                          className="w-full bg-[#264032] border border-white/20 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50 focus:border-[#b9d72b]"
+                        />
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2.5 pt-1">
@@ -738,15 +808,46 @@ export default function App() {
                 </span>
               </div>
 
-              {undoStack.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleUndo}
-                  className="font-display text-[11px] font-bold uppercase tracking-[0.06em] text-white hover:text-[#b9d72b] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 transition-all cursor-pointer"
+              {/* Interruptor Recuadros / Listado (solo PC >= 1024px) */}
+              {isDesktop && (
+                <div
+                  role="group"
+                  aria-label="Formato de vista de reservas"
+                  className="inline-flex items-center gap-1 bg-[#1d3226] p-1 rounded-xl border border-white/10"
                 >
-                  <Undo2 className="w-3.5 h-3.5" />
-                  Deshacer
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setViewMode('grid')
+                      setCurrentPage(1)
+                    }}
+                    aria-pressed={viewMode === 'grid'}
+                    className={
+                      viewMode === 'grid'
+                        ? 'font-display inline-flex items-center gap-1.5 py-1.5 px-2.5 rounded-lg text-[11px] font-bold uppercase tracking-[0.05em] bg-[#b9d72b] text-[#111f16] transition-all cursor-pointer'
+                        : 'font-display inline-flex items-center gap-1.5 py-1.5 px-2.5 rounded-lg text-[11px] font-bold uppercase tracking-[0.05em] text-white/70 hover:text-white transition-all cursor-pointer'
+                    }
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    <span>Recuadros</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setViewMode('list')
+                      setCurrentPage(1)
+                    }}
+                    aria-pressed={viewMode === 'list'}
+                    className={
+                      viewMode === 'list'
+                        ? 'font-display inline-flex items-center gap-1.5 py-1.5 px-2.5 rounded-lg text-[11px] font-bold uppercase tracking-[0.05em] bg-[#b9d72b] text-[#111f16] transition-all cursor-pointer'
+                        : 'font-display inline-flex items-center gap-1.5 py-1.5 px-2.5 rounded-lg text-[11px] font-bold uppercase tracking-[0.05em] text-white/70 hover:text-white transition-all cursor-pointer'
+                    }
+                  >
+                    <List className="w-3.5 h-3.5" />
+                    <span>Listado</span>
+                  </button>
+                </div>
               )}
             </div>
 
@@ -773,7 +874,10 @@ export default function App() {
                   <button
                     key={value}
                     type="button"
-                    onClick={() => setActiveFilter(value)}
+                    onClick={() => {
+                      setActiveFilter(value)
+                      setCurrentPage(1)
+                    }}
                     className={
                       activeFilter === value
                         ? 'font-display py-1.5 px-2.5 rounded-lg text-[11px] font-bold uppercase tracking-[0.05em] bg-[#b9d72b] text-[#111f16] transition-all cursor-pointer'
@@ -786,16 +890,141 @@ export default function App() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3.5 items-stretch">
+            <div>
               {filteredReservations.length === 0 ? (
-                <div className="col-span-full py-8 text-center rounded-2xl bg-[#1d3226]/70 border border-dashed border-white/15">
+                <div className="py-8 text-center rounded-2xl bg-[#1d3226]/70 border border-dashed border-white/15">
                   <p className="text-xs font-medium text-white/60">
                     No hay reservas en esta categoría.
                   </p>
                 </div>
+              ) : effectiveViewMode === 'list' ? (
+                <div className="rounded-2xl bg-[#1d3226]/70 border border-white/10 overflow-hidden shadow-md shadow-black/20">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-[#182a20]/95 border-b border-white/10 font-display text-[10px] font-bold uppercase tracking-[0.08em] text-[#b9d72b]/85">
+                          <th className="py-2.5 pl-4 pr-3 w-[112px]">Estado</th>
+                          <th className="py-2.5 px-3">Artículos</th>
+                          <th className="py-2.5 px-3 w-[170px] xl:w-[200px]">Usuario / Grupo</th>
+                          <th className="py-2.5 px-3 w-[155px] xl:w-[185px]">Encargado</th>
+                          <th className="py-2.5 px-3 w-[145px]">Horario</th>
+                          <th className="py-2.5 pl-3 pr-4 text-right w-[190px]">Acciones</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {paginatedReservations.map((group) => {
+                          const isReservado = group.status === 'reservado'
+                          const { manager: resManager, userGroup: resUserGroup } = parseOwnerInfo(
+                            group.owner
+                          )
+
+                          return (
+                            <tr
+                              key={group.groupId}
+                              className="bg-[#355543]/70 hover:bg-[#355543] transition-colors"
+                            >
+                              {/* Estado */}
+                              <td className="py-2 pl-4 pr-3 align-middle whitespace-nowrap">
+                                {isReservado ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-[0.05em] bg-[#f5b942]/20 text-[#f5b942] border border-[#f5b942]/40">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#f5b942]" />
+                                    Reservado
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-[0.05em] bg-[#4fb3d9]/20 text-[#4fb3d9] border border-[#4fb3d9]/40">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#4fb3d9]" />
+                                    En uso
+                                  </span>
+                                )}
+                              </td>
+
+                              {/* Artículos */}
+                              <td className="py-2 px-3 align-middle">
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                                  {group.entries.map((entry) => (
+                                    <span
+                                      key={entry.id}
+                                      className="text-xs font-semibold text-white leading-snug inline-flex items-center gap-1"
+                                    >
+                                      <span className="text-[#b9d72b] tabular-nums">
+                                        {entry.qty} ×
+                                      </span>
+                                      <span>{getCatalogItem(entry.itemId).name}</span>
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+
+                              {/* Usuario / Grupo */}
+                              <td className="py-2 px-3 align-middle max-w-[200px]">
+                                {resUserGroup ? (
+                                  <span className="text-xs text-white/85 flex items-center gap-1.5 truncate">
+                                    <Users className="w-3 h-3 text-[#b9d72b] shrink-0" />
+                                    <span className="truncate">{resUserGroup}</span>
+                                  </span>
+                                ) : (
+                                  <span className="text-xs text-white/35">—</span>
+                                )}
+                              </td>
+
+                              {/* Encargado */}
+                              <td className="py-2 px-3 align-middle max-w-[185px]">
+                                {resManager ? (
+                                  <span className="text-xs text-white/80 flex items-center gap-1.5 truncate">
+                                    <UserCheck className="w-3 h-3 text-[#b9d72b] shrink-0" />
+                                    <span className="truncate">{resManager}</span>
+                                  </span>
+                                ) : (
+                                  <span className="text-xs text-white/35">—</span>
+                                )}
+                              </td>
+
+                              {/* Horario */}
+                              <td className="py-2 px-3 align-middle whitespace-nowrap">
+                                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/95 tabular-nums">
+                                  <Clock className="w-3.5 h-3.5 text-[#b9d72b] shrink-0" />
+                                  {group.startTime} – {group.endTime} hrs
+                                </span>
+                              </td>
+
+                              {/* Acciones */}
+                              <td className="py-2 pl-3 pr-4 align-middle whitespace-nowrap text-right">
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  {isReservado && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleMarkGroupAsInUse(group)}
+                                      className="font-display inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg bg-[#4fb3d9]/20 hover:bg-[#4fb3d9]/30 border border-[#4fb3d9]/45 text-[#4fb3d9] text-[10px] font-bold uppercase tracking-[0.05em] transition-all active:scale-[0.98] cursor-pointer"
+                                    >
+                                      <Play className="w-3 h-3" />
+                                      <span>En uso</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleReturnGroupToAvailable(group)}
+                                    className="font-display inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg bg-[#8fd14f]/20 hover:bg-[#8fd14f]/30 border border-[#8fd14f]/45 text-[#8fd14f] text-[10px] font-bold uppercase tracking-[0.05em] transition-all active:scale-[0.98] cursor-pointer"
+                                  >
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    <span>Devolver</span>
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
               ) : (
-                filteredReservations.map((group) => {
+              /* Vista en recuadros (máximo 4 recuadros por página) */
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3.5 items-stretch">
+                {paginatedReservations.map((group) => {
                   const isReservado = group.status === 'reservado'
+                  const { manager: resManager, userGroup: resUserGroup } = parseOwnerInfo(
+                    group.owner
+                  )
 
                   return (
                     <article
@@ -836,11 +1065,21 @@ export default function App() {
                               </ul>
                             </div>
                           )}
-                          {group.owner && (
-                            <p className="text-xs text-white/75 mt-1.5 flex items-center gap-1 truncate">
-                              <User className="w-3 h-3 text-[#b9d72b] shrink-0" />
-                              {group.owner}
-                            </p>
+                          {(resUserGroup || resManager) && (
+                            <div className="mt-1.5 space-y-0.5">
+                              {resUserGroup && (
+                                <p className="text-xs text-white/80 flex items-center gap-1.5 truncate">
+                                  <Users className="w-3 h-3 text-[#b9d72b] shrink-0" />
+                                  <span className="truncate">{resUserGroup}</span>
+                                </p>
+                              )}
+                              {resManager && (
+                                <p className="text-[11px] text-white/65 flex items-center gap-1.5 truncate">
+                                  <UserCheck className="w-3 h-3 text-[#b9d72b]/85 shrink-0" />
+                                  <span className="truncate">Enc: {resManager}</span>
+                                </p>
+                              )}
+                            </div>
                           )}
                         </div>
 
@@ -888,9 +1127,60 @@ export default function App() {
                       </div>
                     </article>
                   )
-                })
-              )}
+                })}
+              </div>
+            )}
             </div>
+
+            {/* Paginación */}
+            {filteredReservations.length > itemsPerPage && (
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
+                <span className="text-[11px] font-medium text-white/65 tabular-nums">
+                  Página <strong className="text-white">{safePage}</strong> de{' '}
+                  <strong className="text-white">{totalPages}</strong> ·{' '}
+                  {filteredReservations.length}{' '}
+                  {filteredReservations.length === 1 ? 'reserva' : 'reservas'}
+                </span>
+
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safePage <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    aria-label="Página anterior"
+                    className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-[#1d3226] hover:bg-[#355543] border border-white/15 text-white/85 hover:text-[#b9d72b] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+
+                  {Array.from({ length: totalPages }, (_, idx) => idx + 1).map((page) => (
+                    <button
+                      key={page}
+                      type="button"
+                      onClick={() => setCurrentPage(page)}
+                      aria-current={page === safePage ? 'page' : undefined}
+                      className={
+                        page === safePage
+                          ? 'font-display min-w-[32px] h-8 px-2 rounded-lg bg-[#b9d72b] text-[#111f16] text-xs font-extrabold tabular-nums transition-all cursor-pointer'
+                          : 'font-display min-w-[32px] h-8 px-2 rounded-lg bg-[#1d3226] hover:bg-[#355543] border border-white/15 text-white/75 hover:text-white text-xs font-bold tabular-nums transition-all cursor-pointer'
+                      }
+                    >
+                      {page}
+                    </button>
+                  ))}
+
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                    aria-label="Página siguiente"
+                    className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-[#1d3226] hover:bg-[#355543] border border-white/15 text-white/85 hover:text-[#b9d72b] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
         </div>
       </main>
