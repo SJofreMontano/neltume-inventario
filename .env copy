@@ -8,3 +8,15 @@ TELEGRAM_CHANNEL_ID =
 APPS_SCRIPT_TOKEN =
 
 APPS_SCRIPT_URL =
+
+CRON_SECRET = 
+
+TIMEZONE = America/Santiago
+
+WARNING_MINUTES_BEFORE = 15
+
+# secretos pwa (mismos de la app service)
+
+VITE_API_TOKEN = 
+
+VITE_API_URL = 
