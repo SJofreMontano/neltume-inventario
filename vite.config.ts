@@ -11,11 +11,11 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['pwa-192x192.png', 'pwa-512x512.png'],
       manifest: {
-        name: 'Inventario Parque Neltume',
-        short_name: 'Neltume Inv',
-        description: 'Control de inventario y préstamos de equipos',
-        theme_color: '#15803d',
-        background_color: '#ffffff',
+        name: 'Parque Neltume - Inventario',
+        short_name: 'Inventario',
+        description: 'Control rápido de inventario de arneses y cascos — Parque Neltume',
+        theme_color: '#355543',
+        background_color: '#07110f',
         display: 'standalone',
         icons: [
           {

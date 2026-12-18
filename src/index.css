@@ -1,1 +1,93 @@
 @import "tailwindcss";
+
+:root {
+  --neltume-bg-deep: #07110f;
+  --neltume-mist: #14384a;
+  --neltume-forest: #162d22;
+  --neltume-card: #355543;
+  --neltume-card-dark: #264032;
+  --neltume-border: rgba(255, 255, 255, 0.14);
+  --neltume-lime: #b9d72b;
+  --neltume-lime-hover: #c4e22e;
+  --neltume-ink-dark: #111f16;
+  --state-disponible: #8fd14f;
+  --state-reservado: #f5b942;
+  --state-en-uso: #4fb3d9;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  background:
+    radial-gradient(circle at 12% 8%, rgba(20, 56, 74, 0.92) 0%, rgba(7, 17, 15, 0) 48%),
+    radial-gradient(circle at 88% 85%, rgba(22, 45, 34, 0.95) 0%, rgba(7, 17, 15, 0) 55%),
+    linear-gradient(155deg, #0b1c24 0%, #07110f 48%, #162d22 100%);
+  background-attachment: fixed;
+  color: #f4f7f5;
+  margin: 0;
+  min-height: 100vh;
+}
+
+.font-display {
+  font-family: 'Montserrat', system-ui, -apple-system, sans-serif;
+}
+
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: none;
+}
+
+select option {
+  background-color: #264032;
+  color: #ffffff;
+}
+
+input[type='number']::-webkit-inner-spin-button,
+input[type='number']::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type='number'] {
+  -moz-appearance: textfield;
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 14px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+.animate-toast {
+  animation: toastIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+input[type='time']::-webkit-calendar-picker-indicator {
+  filter: invert(88%) sepia(24%) saturate(750%) hue-rotate(25deg) brightness(98%) contrast(92%);
+  cursor: pointer;
+}
+
+.collapsible-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 0.34s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease;
+}
+
+.collapsible-panel.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.collapsible-inner {
+  overflow: hidden;
+}
