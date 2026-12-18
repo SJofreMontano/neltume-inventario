@@ -9,9 +9,9 @@ import {
   Clock,
   Info,
   Minus,
-  Pencil,
   Play,
   Plus,
+  Trash2,
   Undo2,
   User,
   X,
@@ -25,35 +25,60 @@ import {
   returnReservation,
   saveLocalReservations,
   updateReservationStatus,
-  updateReservationTime,
 } from './services/api'
 
-const TIME_SLOTS: [string, string][] = [
-  ['09:00', '11:00'],
-  ['11:00', '13:00'],
-  ['14:00', '16:00'],
-  ['16:00', '18:00'],
-]
+interface ReservationRow {
+  rowId: string
+  itemId: string
+  qty: number
+}
+
+interface ReservationGroup {
+  groupId: string
+  entries: Reservation[]
+  startTime: string
+  endTime: string
+  owner?: string
+  status: Reservation['status']
+}
+
+const GROUPS_STORAGE_KEY = 'parque_neltume_reservation_groups_v1'
+
+function loadGroupMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(GROUPS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveGroupMap(map: Record<string, string>) {
+  try {
+    localStorage.setItem(GROUPS_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    // Ignorar errores de almacenamiento local
+  }
+}
 
 export default function App() {
   const [catalog, setCatalog] = useState<CatalogItem[]>(DEFAULT_CATALOG)
   const [reservations, setReservations] = useState<Reservation[]>([])
-  const [selectedId, setSelectedId] = useState<string>(DEFAULT_CATALOG[0].id)
+  const [groupMap, setGroupMap] = useState<Record<string, string>>(() => loadGroupMap())
   const [activeFilter, setActiveFilter] = useState<FilterType>('todas')
   const [isReserveOpen, setIsReserveOpen] = useState(false)
   const [isSummaryOpen, setIsSummaryOpen] = useState(false)
   const [undoStack, setUndoStack] = useState<Reservation[][]>([])
 
-  // Campos del formulario de reserva
-  const [qty, setQty] = useState<number>(1)
+  // Campos del formulario de reserva (disposición en 2 pasos)
+  const [rows, setRows] = useState<ReservationRow[]>([
+    { rowId: 'row-1', itemId: '', qty: 1 },
+  ])
   const [startTime, setStartTime] = useState<string>('10:00')
   const [endTime, setEndTime] = useState<string>('12:00')
   const [owner, setOwner] = useState<string>('')
-
-  // Edición inline de horario
-  const [editingId, setEditingId] = useState<string | null>(null)
-  const [editStart, setEditStart] = useState<string>('')
-  const [editEnd, setEditEnd] = useState<string>('')
 
   // Toast
   const [toast, setToast] = useState<ToastMessage | null>(null)
@@ -65,7 +90,6 @@ export default function App() {
         const [catData, resData] = await Promise.all([fetchCatalog(), fetchReservations()])
         setCatalog(catData)
         setReservations(resData)
-        if (catData.length > 0) setSelectedId(catData[0].id)
       } catch {
         showToast('No se pudo conectar al servidor, usando datos locales', 'error')
       }
@@ -105,34 +129,53 @@ export default function App() {
     setUndoStack((prev) => prev.slice(0, -1))
     setReservations(previous)
     saveLocalReservations(previous)
-    setEditingId(null)
     showToast('Último cambio deshecho', 'info')
   }
 
-  function changeQty(delta: number) {
-    const stats = getItemStats(selectedId)
-    const max = Math.max(1, stats.disponible)
-    setQty((prev) => Math.max(1, Math.min(max, prev + delta)))
+  function updateRowItem(rowId: string, newItemId: string) {
+    if (newItemId) {
+      const isDuplicate = rows.some((r) => r.rowId !== rowId && r.itemId === newItemId)
+      if (isDuplicate) {
+        showToast('Ese artículo ya fue agregado a la reserva', 'error')
+        return
+      }
+      const stats = getItemStats(newItemId)
+      if (stats.disponible <= 0) {
+        showToast('No hay unidades disponibles de ese artículo', 'error')
+        return
+      }
+    }
+    setRows((prev) =>
+      prev.map((row) => (row.rowId === rowId ? { ...row, itemId: newItemId, qty: 1 } : row))
+    )
   }
 
-  function handleSelectItem(id: string) {
-    setSelectedId(id)
-    setQty(1)
+  function updateRowQty(rowId: string, nextQty: number) {
+    setRows((prev) =>
+      prev.map((row) => {
+        if (row.rowId !== rowId || !row.itemId) return row
+        const max = Math.max(1, getItemStats(row.itemId).disponible)
+        return { ...row, qty: Math.max(1, Math.min(max, nextQty)) }
+      })
+    )
+  }
+
+  function addRow() {
+    const selectableCount = catalog.filter((c) => getItemStats(c.id).disponible > 0).length
+    if (rows.length >= selectableCount) return
+    setRows((prev) => [...prev, { rowId: `row-${Date.now()}`, itemId: '', qty: 1 }])
+  }
+
+  function removeRow(rowId: string) {
+    setRows((prev) => {
+      if (prev.length <= 1) return prev
+      return prev.filter((r) => r.rowId !== rowId)
+    })
   }
 
   async function handleReserve(e: FormEvent) {
     e.preventDefault()
-    const cat = getCatalogItem(selectedId)
-    const stats = getItemStats(selectedId)
 
-    if (stats.disponible <= 0) {
-      showToast(`No hay ${cat.name} disponibles`, 'error')
-      return
-    }
-    if (qty > stats.disponible) {
-      showToast(`Solo hay ${stats.disponible} disponible(s)`, 'error')
-      return
-    }
     if (!startTime || !endTime) {
       showToast('Selecciona hora de inicio y término', 'error')
       return
@@ -142,97 +185,170 @@ export default function App() {
       return
     }
 
+    const totalsByItem = new Map<string, number>()
+    for (const row of rows) {
+      if (!row.itemId) {
+        showToast('Selecciona un artículo en todas las filas o elimina las vacías', 'error')
+        return
+      }
+      totalsByItem.set(row.itemId, (totalsByItem.get(row.itemId) || 0) + row.qty)
+    }
+
+    for (const [itemId, totalQty] of totalsByItem.entries()) {
+      const cat = getCatalogItem(itemId)
+      const stats = getItemStats(itemId)
+      if (stats.disponible <= 0) {
+        showToast(`No hay ${cat.name} disponibles`, 'error')
+        return
+      }
+      if (totalQty > stats.disponible) {
+        showToast(`Solo hay ${stats.disponible} ${cat.name} disponible(s)`, 'error')
+        return
+      }
+    }
+
     try {
-      const created = await createReservation({
-        itemId: cat.id,
-        qty,
-        startTime,
-        endTime,
-        owner: owner.trim(),
-      })
+      const createdList: Reservation[] = []
+      for (const [itemId, totalQty] of totalsByItem.entries()) {
+        const created = await createReservation({
+          itemId,
+          qty: totalQty,
+          startTime,
+          endTime,
+          owner: owner.trim(),
+        })
+        createdList.push(created)
+      }
+
+      if (createdList.length > 1) {
+        const batchGroupId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        const nextGroupMap = { ...groupMap }
+        for (const item of createdList) {
+          nextGroupMap[item.id] = batchGroupId
+        }
+        setGroupMap(nextGroupMap)
+        saveGroupMap(nextGroupMap)
+      }
 
       pushUndoSnapshot(reservations)
-      const next = [created, ...reservations]
+      const next = [...createdList.reverse(), ...reservations]
       setReservations(next)
       saveLocalReservations(next)
 
-      setQty(1)
+      setRows([{ rowId: `row-${Date.now()}`, itemId: '', qty: 1 }])
       setOwner('')
       setIsReserveOpen(false)
-      showToast(`Reservado: ${qty}× ${cat.name} (${startTime}–${endTime})`, 'reservado')
+
+      if (createdList.length === 1) {
+        const only = createdList[0]
+        const cat = getCatalogItem(only.itemId)
+        showToast(`Reservado: ${only.qty}× ${cat.name} (${startTime}–${endTime})`, 'reservado')
+      } else {
+        showToast(
+          `Reserva creada con ${createdList.length} tipos de artículo (${startTime}–${endTime})`,
+          'reservado'
+        )
+      }
     } catch {
       showToast('Error al guardar la reserva', 'error')
     }
   }
 
-  async function handleMarkAsInUse(res: Reservation) {
+  async function handleMarkGroupAsInUse(group: ReservationGroup) {
     try {
-      await updateReservationStatus(res.id, 'enUso')
+      await Promise.all(group.entries.map((r) => updateReservationStatus(r.id, 'enUso')))
       pushUndoSnapshot(reservations)
+      const targetIds = new Set(group.entries.map((r) => r.id))
       const next = reservations.map((r) =>
-        r.id === res.id ? { ...r, status: 'enUso' as const } : r
+        targetIds.has(r.id) ? { ...r, status: 'enUso' as const } : r
       )
       setReservations(next)
       saveLocalReservations(next)
-      setEditingId(null)
-      const cat = getCatalogItem(res.itemId)
-      showToast(`${res.qty}× ${cat.name} ahora en uso`, 'enUso')
+      if (group.entries.length === 1) {
+        const only = group.entries[0]
+        const cat = getCatalogItem(only.itemId)
+        showToast(`${only.qty}× ${cat.name} ahora en uso`, 'enUso')
+      } else {
+        showToast(`Reserva (${group.entries.length} tipos de artículo) ahora en uso`, 'enUso')
+      }
     } catch {
       showToast('Error al actualizar estado', 'error')
     }
   }
 
-  async function handleReturnToAvailable(res: Reservation) {
+  async function handleReturnGroupToAvailable(group: ReservationGroup) {
     try {
-      await returnReservation(res.id)
+      await Promise.all(group.entries.map((r) => returnReservation(r.id)))
       pushUndoSnapshot(reservations)
-      const next = reservations.filter((r) => r.id !== res.id)
+      const targetIds = new Set(group.entries.map((r) => r.id))
+      const next = reservations.filter((r) => !targetIds.has(r.id))
       setReservations(next)
       saveLocalReservations(next)
-      setEditingId(null)
-      const cat = getCatalogItem(res.itemId)
-      showToast(`${res.qty}× ${cat.name} devuelto(s) a disponible`, 'disponible')
+
+      const nextGroupMap = { ...groupMap }
+      let mapChanged = false
+      for (const id of targetIds) {
+        if (id in nextGroupMap) {
+          delete nextGroupMap[id]
+          mapChanged = true
+        }
+      }
+      if (mapChanged) {
+        setGroupMap(nextGroupMap)
+        saveGroupMap(nextGroupMap)
+      }
+
+      if (group.entries.length === 1) {
+        const only = group.entries[0]
+        const cat = getCatalogItem(only.itemId)
+        showToast(`${only.qty}× ${cat.name} devuelto(s) a disponible`, 'disponible')
+      } else {
+        showToast(
+          `Reserva (${group.entries.length} tipos de artículo) devuelta a disponible`,
+          'disponible'
+        )
+      }
     } catch {
       showToast('Error al devolver artículos', 'error')
     }
   }
 
-  function toggleEditTime(res: Reservation) {
-    if (editingId === res.id) {
-      setEditingId(null)
-    } else {
-      setEditingId(res.id)
-      setEditStart(res.startTime)
-      setEditEnd(res.endTime)
-    }
-  }
+  // Agrupa en una sola tarjeta las reservas creadas juntas con más de un tipo de artículo
+  const groupedReservations: ReservationGroup[] = (() => {
+    const groups: ReservationGroup[] = []
+    const byKey = new Map<string, ReservationGroup>()
 
-  async function handleSaveEditedTime(id: string) {
-    if (!editStart || !editEnd || editStart >= editEnd) {
-      showToast('Ingresa un horario válido (inicio < término)', 'error')
-      return
+    for (const res of reservations) {
+      const mappedGroup = groupMap[res.id]
+      const key = mappedGroup ? `${mappedGroup}::${res.status}` : res.id
+      const existing = byKey.get(key)
+      if (existing) {
+        existing.entries.push(res)
+      } else {
+        const group: ReservationGroup = {
+          groupId: key,
+          entries: [res],
+          startTime: res.startTime,
+          endTime: res.endTime,
+          owner: res.owner,
+          status: res.status,
+        }
+        byKey.set(key, group)
+        groups.push(group)
+      }
     }
-    try {
-      await updateReservationTime(id, editStart, editEnd)
-      pushUndoSnapshot(reservations)
-      const next = reservations.map((r) =>
-        r.id === id ? { ...r, startTime: editStart, endTime: editEnd } : r
-      )
-      setReservations(next)
-      saveLocalReservations(next)
-      setEditingId(null)
-      showToast(`Horario actualizado: ${editStart} – ${editEnd} hrs`, 'info')
-    } catch {
-      showToast('Error al actualizar el horario', 'error')
-    }
-  }
 
-  const selectedStats = getItemStats(selectedId)
-  const reservedCount = reservations.filter((r) => r.status === 'reservado').length
-  const inUseCount = reservations.filter((r) => r.status === 'enUso').length
-  const filteredReservations = reservations.filter((r) =>
-    activeFilter === 'todas' ? true : r.status === activeFilter
+    return groups
+  })()
+
+  const reservedCount = groupedReservations.filter((g) => g.status === 'reservado').length
+  const inUseCount = groupedReservations.filter((g) => g.status === 'enUso').length
+  const filteredReservations = groupedReservations.filter((g) =>
+    activeFilter === 'todas' ? true : g.status === activeFilter
   )
+
+  const selectableCatalogCount = catalog.filter((c) => getItemStats(c.id).disponible > 0).length
+  const canAddMoreRows = rows.length < selectableCatalogCount
 
   const toastStyles: Record<ToastType, string> = {
     disponible: 'bg-[#8fd14f] text-[#111f16]',
@@ -339,206 +455,177 @@ export default function App() {
           <div className={`collapsible-panel ${isReserveOpen ? 'is-open' : ''}`} aria-hidden={!isReserveOpen}>
             <div className="collapsible-inner">
               <section className="bg-[#355543] rounded-3xl shadow-2xl shadow-black/40 p-4 sm:p-6">
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start">
-                  {/* Columna izquierda */}
-                  <div className="lg:col-span-5 space-y-4">
-                    <div>
-                      <label
-                        htmlFor="itemSelect"
-                        className="font-display block text-[11px] font-bold text-[#b9d72b] uppercase tracking-[0.1em] mb-2"
-                      >
-                        Artículo del inventario
-                      </label>
-                      <div className="relative">
-                        <select
-                          id="itemSelect"
-                          value={selectedId}
-                          onChange={(e) => handleSelectItem(e.target.value)}
-                          className="w-full bg-[#264032] hover:bg-[#20362a] border border-white/20 rounded-2xl py-4 pl-4 pr-11 text-base font-semibold text-white focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50 focus:border-[#b9d72b] transition-all cursor-pointer shadow-inner"
-                        >
-                          {catalog.map((cat) => {
-                            const s = getItemStats(cat.id)
-                            return (
-                              <option key={cat.id} value={cat.id}>
-                                {cat.name} — {s.disponible} disp. de {cat.total}
-                              </option>
-                            )
-                          })}
-                        </select>
-                        <div className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 text-[#b9d72b]">
-                          <ChevronDown className="w-5 h-5" />
-                        </div>
-                      </div>
+                <form onSubmit={handleReserve} className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start">
+                  {/* Paso 1 (Izquierda): Selección de equipos */}
+                  <div className="lg:col-span-7 space-y-3.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-display text-[11px] font-bold text-[#b9d72b] uppercase tracking-[0.1em]">
+                        1. Equipos a reservar
+                      </span>
+                      <span className="text-[11px] text-white/60 tabular-nums">
+                        {rows.length} {rows.length === 1 ? 'tipo' : 'tipos'}
+                      </span>
                     </div>
 
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-display font-semibold uppercase tracking-[0.06em] text-white/80 text-[11px]">
-                          Stock del artículo
-                        </span>
-                        <span className="font-semibold text-[#111f16] bg-[#b9d72b] px-2.5 py-0.5 rounded-full text-[11px] tabular-nums">
-                          {selectedStats.total} unidades
-                        </span>
-                      </div>
+                    <div className="space-y-2.5">
+                      {rows.map((row) => {
+                        const hasItem = Boolean(row.itemId)
+                        const maxForRow = hasItem ? getItemStats(row.itemId).disponible : 0
+                        return (
+                          <div
+                            key={row.rowId}
+                            className="bg-[#264032]/55 rounded-2xl p-2.5 flex flex-col sm:flex-row sm:items-center gap-2.5"
+                          >
+                            {/* Selector de artículo */}
+                            <div className="relative flex-1 min-w-0">
+                              <select
+                                value={row.itemId}
+                                onChange={(e) => updateRowItem(row.rowId, e.target.value)}
+                                aria-label="Seleccionar artículo"
+                                className={`w-full bg-[#264032] hover:bg-[#20362a] border border-white/20 rounded-xl py-3 pl-3.5 pr-10 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50 focus:border-[#b9d72b] transition-all cursor-pointer ${
+                                  hasItem ? 'text-white' : 'text-white/60'
+                                }`}
+                              >
+                                <option value="">Seleccionar artículo</option>
+                                {catalog.map((cat) => {
+                                  const stats = getItemStats(cat.id)
+                                  const isSelectedElsewhere = rows.some(
+                                    (other) => other.rowId !== row.rowId && other.itemId === cat.id
+                                  )
+                                  const isOutOfStock = stats.disponible <= 0
+                                  const isDisabled = isSelectedElsewhere || isOutOfStock
+                                  return (
+                                    <option key={cat.id} value={cat.id} disabled={isDisabled}>
+                                      {cat.name} —{' '}
+                                      {isSelectedElsewhere
+                                        ? 'ya seleccionado'
+                                        : isOutOfStock
+                                          ? 'sin stock'
+                                          : `${stats.disponible} disp.`}
+                                    </option>
+                                  )
+                                })}
+                              </select>
+                              <div className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[#b9d72b]">
+                                <ChevronDown className="w-4 h-4" />
+                              </div>
+                            </div>
 
-                      <div className="grid grid-cols-3 gap-2.5">
-                        <div className="bg-[#264032] border border-[#8fd14f]/35 rounded-2xl p-2.5 text-center">
-                          <div className="flex items-center justify-center gap-1.5 text-[11px] font-semibold text-[#b9d72b]">
-                            <span className="w-2 h-2 rounded-full bg-[#8fd14f]" />
-                            Disponible
+                            {/* Cantidad + Máx + Quitar en línea */}
+                            <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                              <div
+                                className={`inline-flex items-center bg-[#264032] border border-white/15 rounded-xl p-1 transition-opacity ${
+                                  hasItem ? 'opacity-100' : 'opacity-45'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  disabled={!hasItem}
+                                  onClick={() => updateRowQty(row.rowId, row.qty - 1)}
+                                  aria-label="Disminuir cantidad"
+                                  className="w-9 h-9 rounded-lg bg-[#355543] hover:bg-[#3f644f] active:scale-95 text-white flex items-center justify-center transition-all cursor-pointer disabled:cursor-not-allowed disabled:hover:bg-[#355543]"
+                                >
+                                  <Minus className="w-3.5 h-3.5" />
+                                </button>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  disabled={!hasItem}
+                                  value={row.qty}
+                                  onChange={(e) => {
+                                    const val = parseInt(e.target.value, 10)
+                                    updateRowQty(row.rowId, Number.isFinite(val) && val > 0 ? val : 1)
+                                  }}
+                                  aria-label="Cantidad a reservar"
+                                  className="w-12 text-center bg-transparent text-base font-bold text-white focus:outline-none tabular-nums disabled:cursor-not-allowed"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={!hasItem}
+                                  onClick={() => updateRowQty(row.rowId, row.qty + 1)}
+                                  aria-label="Aumentar cantidad"
+                                  className="w-9 h-9 rounded-lg bg-[#355543] hover:bg-[#3f644f] active:scale-95 text-white flex items-center justify-center transition-all cursor-pointer disabled:cursor-not-allowed disabled:hover:bg-[#355543]"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+
+                              <button
+                                type="button"
+                                disabled={!hasItem}
+                                onClick={() => updateRowQty(row.rowId, Math.max(1, maxForRow))}
+                                className="font-display h-11 px-3 rounded-xl bg-[#264032] hover:bg-[#1f3529] active:scale-95 border border-[#b9d72b]/45 text-[#b9d72b] text-[11px] font-bold uppercase tracking-[0.06em] transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-[#264032]"
+                              >
+                                Máx
+                              </button>
+
+                              {rows.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    removeRow(row.rowId)
+                                  }}
+                                  aria-label="Quitar artículo"
+                                  className="w-11 h-11 shrink-0 rounded-xl bg-[#264032] hover:bg-rose-500/20 border border-white/15 hover:border-rose-400/40 text-white/70 hover:text-rose-300 flex items-center justify-center transition-all cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          <p className="text-2xl font-bold text-white mt-0.5 tabular-nums">
-                            {selectedStats.disponible}
-                          </p>
-                        </div>
-
-                        <div className="bg-[#264032] border border-[#f5b942]/35 rounded-2xl p-2.5 text-center">
-                          <div className="flex items-center justify-center gap-1.5 text-[11px] font-semibold text-[#f5b942]">
-                            <span className="w-2 h-2 rounded-full bg-[#f5b942]" />
-                            Reservado
-                          </div>
-                          <p className="text-2xl font-bold text-white mt-0.5 tabular-nums">
-                            {selectedStats.reservado}
-                          </p>
-                        </div>
-
-                        <div className="bg-[#264032] border border-[#4fb3d9]/35 rounded-2xl p-2.5 text-center">
-                          <div className="flex items-center justify-center gap-1.5 text-[11px] font-semibold text-[#4fb3d9]">
-                            <span className="w-2 h-2 rounded-full bg-[#4fb3d9]" />
-                            En uso
-                          </div>
-                          <p className="text-2xl font-bold text-white mt-0.5 tabular-nums">
-                            {selectedStats.enUso}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="w-full h-2.5 rounded-full bg-[#1b2e24] border border-white/10 overflow-hidden flex">
-                        <div
-                          className="h-full bg-[#8fd14f] transition-all duration-300"
-                          style={{ width: `${(selectedStats.disponible / selectedStats.total) * 100}%` }}
-                        />
-                        <div
-                          className="h-full bg-[#f5b942] transition-all duration-300"
-                          style={{ width: `${(selectedStats.reservado / selectedStats.total) * 100}%` }}
-                        />
-                        <div
-                          className="h-full bg-[#4fb3d9] transition-all duration-300"
-                          style={{ width: `${(selectedStats.enUso / selectedStats.total) * 100}%` }}
-                        />
-                      </div>
+                        )
+                      })}
                     </div>
+
+                    <button
+                      type="button"
+                      disabled={!canAddMoreRows}
+                      onClick={addRow}
+                      className="font-display w-full py-2.5 px-4 rounded-xl bg-[#264032]/75 hover:bg-[#264032] active:scale-[0.99] border border-dashed border-[#b9d72b]/45 hover:border-[#b9d72b] text-[#b9d72b] text-xs font-bold uppercase tracking-[0.06em] inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#264032]/75 disabled:hover:border-[#b9d72b]/45"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Agregar otro artículo</span>
+                    </button>
                   </div>
 
-                  <hr className="border-white/12 lg:hidden" />
+                  {/* Paso 2 (Derecha): Horario, responsable y acciones */}
+                  <div className="lg:col-span-5 bg-[#264032]/55 rounded-2xl p-4 space-y-3.5">
+                    <span className="font-display block text-[11px] font-bold text-[#b9d72b] uppercase tracking-[0.1em]">
+                      2. Horario y responsable
+                    </span>
 
-                  {/* Columna derecha: Formulario */}
-                  <form onSubmit={handleReserve} className="lg:col-span-7 space-y-4">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-display text-[11px] font-bold text-[#b9d72b] uppercase tracking-[0.1em]">
-                        Cantidad
+                    <div>
+                      <span className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-white/70 mb-1">
+                        Horario (inicio – término)
                       </span>
-
-                      <div className="flex items-center gap-2">
-                        <div className="inline-flex items-center bg-[#264032] border border-white/15 rounded-2xl p-1">
-                          <button
-                            type="button"
-                            onClick={() => changeQty(-1)}
-                            aria-label="Disminuir cantidad"
-                            className="w-10 h-10 rounded-xl bg-[#355543] hover:bg-[#3f644f] active:scale-95 text-white flex items-center justify-center transition-all cursor-pointer"
-                          >
-                            <Minus className="w-4 h-4" />
-                          </button>
-                          <input
-                            type="number"
-                            min={1}
-                            value={qty}
-                            onChange={(e) => {
-                              const val = parseInt(e.target.value, 10)
-                              setQty(Number.isFinite(val) && val > 0 ? val : 1)
-                            }}
-                            aria-label="Cantidad a reservar"
-                            className="w-14 text-center bg-transparent text-lg font-bold text-white focus:outline-none tabular-nums"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => changeQty(1)}
-                            aria-label="Aumentar cantidad"
-                            className="w-10 h-10 rounded-xl bg-[#355543] hover:bg-[#3f644f] active:scale-95 text-white flex items-center justify-center transition-all cursor-pointer"
-                          >
-                            <Plus className="w-4 h-4" />
-                          </button>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => setQty(Math.max(1, selectedStats.disponible))}
-                          className="font-display h-12 px-3.5 rounded-2xl bg-[#264032] hover:bg-[#1f3529] active:scale-95 border border-[#b9d72b]/45 text-[#b9d72b] text-xs font-bold uppercase tracking-[0.06em] transition-all cursor-pointer"
-                        >
-                          Máx
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="font-display text-[11px] font-bold text-[#b9d72b] uppercase tracking-[0.1em]">
-                          Horario de reserva
-                        </span>
-                        <span className="text-[11px] text-white/60">09:00 a 19:00 hrs</span>
-                      </div>
-
                       <div className="grid grid-cols-2 gap-2.5">
-                        <label className="block">
-                          <span className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-white/70 mb-1">
-                            Inicio
-                          </span>
-                          <input
-                            type="time"
-                            value={startTime}
-                            onChange={(e) => setStartTime(e.target.value)}
-                            required
-                            className="w-full bg-[#264032] border border-white/20 rounded-xl px-3 py-2.5 text-sm font-semibold text-white focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50 focus:border-[#b9d72b]"
-                          />
-                        </label>
-                        <label className="block">
-                          <span className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-white/70 mb-1">
-                            Término
-                          </span>
-                          <input
-                            type="time"
-                            value={endTime}
-                            onChange={(e) => setEndTime(e.target.value)}
-                            required
-                            className="w-full bg-[#264032] border border-white/20 rounded-xl px-3 py-2.5 text-sm font-semibold text-white focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50 focus:border-[#b9d72b]"
-                          />
-                        </label>
-                      </div>
-
-                      <div className="flex flex-wrap gap-1.5 pt-0.5">
-                        {TIME_SLOTS.map(([s, e]) => (
-                          <button
-                            key={`${s}-${e}`}
-                            type="button"
-                            onClick={() => {
-                              setStartTime(s)
-                              setEndTime(e)
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-[#264032] hover:bg-[#1f3529] border border-white/15 text-[11px] font-medium text-white/85 hover:text-[#b9d72b] transition-colors cursor-pointer"
-                          >
-                            {s}–{e}
-                          </button>
-                        ))}
+                        <input
+                          type="time"
+                          value={startTime}
+                          onChange={(e) => setStartTime(e.target.value)}
+                          aria-label="Hora de inicio"
+                          required
+                          className="w-full bg-[#264032] border border-white/20 rounded-xl px-3 py-2.5 text-sm font-semibold text-white focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50 focus:border-[#b9d72b]"
+                        />
+                        <input
+                          type="time"
+                          value={endTime}
+                          onChange={(e) => setEndTime(e.target.value)}
+                          aria-label="Hora de término"
+                          required
+                          className="w-full bg-[#264032] border border-white/20 rounded-xl px-3 py-2.5 text-sm font-semibold text-white focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50 focus:border-[#b9d72b]"
+                        />
                       </div>
                     </div>
 
                     <div>
                       <label
                         htmlFor="ownerInput"
-                        className="font-display block text-[11px] font-bold text-[#b9d72b] uppercase tracking-[0.1em] mb-1.5"
+                        className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-white/70 mb-1"
                       >
                         Responsable o grupo{' '}
-                        <span className="font-normal text-white/50 normal-case tracking-normal">
+                        <span className="font-normal text-white/45 normal-case tracking-normal">
                           (opcional)
                         </span>
                       </label>
@@ -556,25 +643,25 @@ export default function App() {
                     <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2.5 pt-1">
                       <button
                         type="submit"
-                        disabled={selectedStats.disponible <= 0}
-                        className="font-display w-full py-3.5 px-4 rounded-2xl bg-[#b9d72b] hover:bg-[#c4e22e] active:scale-[0.98] text-[#111f16] font-extrabold text-xs sm:text-sm uppercase tracking-[0.08em] shadow-md shadow-black/25 flex items-center justify-center gap-2 transition-all disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                        disabled={selectableCatalogCount === 0}
+                        className="font-display w-full py-3.5 px-4 rounded-xl bg-[#b9d72b] hover:bg-[#c4e22e] active:scale-[0.98] text-[#111f16] font-extrabold text-xs sm:text-sm uppercase tracking-[0.08em] shadow-md shadow-black/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         <CalendarCheck2 className="w-4 h-4" />
                         <span>
-                          {selectedStats.disponible > 0 ? 'Confirmar reserva' : 'Sin stock disponible'}
+                          {selectableCatalogCount > 0 ? 'Confirmar reserva' : 'Sin stock disponible'}
                         </span>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => setIsReserveOpen(false)}
-                        className="font-display py-3.5 px-4 rounded-2xl bg-[#264032] hover:bg-[#1f3529] active:scale-[0.98] border border-white/15 text-white/85 hover:text-white font-bold text-xs uppercase tracking-[0.06em] transition-all cursor-pointer"
+                        className="font-display py-3.5 px-4 rounded-xl bg-[#264032] hover:bg-[#1f3529] active:scale-[0.98] border border-white/15 text-white/85 hover:text-white font-bold text-xs uppercase tracking-[0.06em] transition-all cursor-pointer"
                       >
                         Cancelar
                       </button>
                     </div>
-                  </form>
-                </div>
+                  </div>
+                </form>
               </section>
             </div>
           </div>
@@ -586,6 +673,7 @@ export default function App() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   {catalog.map((cat) => {
                     const s = getItemStats(cat.id)
+                    const safeTotal = cat.total > 0 ? cat.total : 1
                     return (
                       <div
                         key={cat.id}
@@ -600,15 +688,15 @@ export default function App() {
                         <div className="w-full h-2 rounded-full bg-[#1b2e24] overflow-hidden flex">
                           <div
                             className="h-full bg-[#8fd14f] transition-all duration-300"
-                            style={{ width: `${(s.disponible / cat.total) * 100}%` }}
+                            style={{ width: `${(s.disponible / safeTotal) * 100}%` }}
                           />
                           <div
                             className="h-full bg-[#f5b942] transition-all duration-300"
-                            style={{ width: `${(s.reservado / cat.total) * 100}%` }}
+                            style={{ width: `${(s.reservado / safeTotal) * 100}%` }}
                           />
                           <div
                             className="h-full bg-[#4fb3d9] transition-all duration-300"
-                            style={{ width: `${(s.enUso / cat.total) * 100}%` }}
+                            style={{ width: `${(s.enUso / safeTotal) * 100}%` }}
                           />
                         </div>
                         <div className="grid grid-cols-3 gap-1 text-[10px] font-semibold tabular-nums text-center">
@@ -646,7 +734,7 @@ export default function App() {
                 <CalendarClock className="w-4 h-4" />
                 <span>Reservas actuales</span>
                 <span className="px-2 py-0.5 rounded-full bg-[#355543] border border-white/15 text-white text-[10px] font-bold tabular-nums">
-                  {reservations.length}
+                  {groupedReservations.length}
                 </span>
               </div>
 
@@ -698,7 +786,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3.5 items-stretch">
               {filteredReservations.length === 0 ? (
                 <div className="col-span-full py-8 text-center rounded-2xl bg-[#1d3226]/70 border border-dashed border-white/15">
                   <p className="text-xs font-medium text-white/60">
@@ -706,27 +794,52 @@ export default function App() {
                   </p>
                 </div>
               ) : (
-                filteredReservations.map((res) => {
-                  const cat = getCatalogItem(res.itemId)
-                  const isReservado = res.status === 'reservado'
-                  const isEditing = editingId === res.id
+                filteredReservations.map((group) => {
+                  const isReservado = group.status === 'reservado'
 
                   return (
                     <article
-                      key={res.id}
+                      key={group.groupId}
                       className={`bg-[#355543] border ${
                         isReservado ? 'border-[#f5b942]/30' : 'border-[#4fb3d9]/30'
-                      } rounded-2xl p-3.5 space-y-3 shadow-md shadow-black/20`}
+                      } rounded-2xl p-3.5 flex flex-col h-full gap-3 shadow-md shadow-black/20`}
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <h3 className="text-sm font-bold text-white leading-snug">
-                            <span className="text-[#b9d72b] tabular-nums">{res.qty} ×</span> {cat.name}
-                          </h3>
-                          {res.owner && (
-                            <p className="text-xs text-white/75 mt-0.5 flex items-center gap-1 truncate">
+                        <div className="min-w-0 flex-1">
+                          {group.entries.length === 1 ? (
+                            <h3 className="text-sm font-bold text-white leading-snug">
+                              <span className="text-[#b9d72b] tabular-nums">
+                                {group.entries[0].qty} ×
+                              </span>{' '}
+                              {getCatalogItem(group.entries[0].itemId).name}
+                            </h3>
+                          ) : (
+                            <div className="space-y-1.5">
+                              <span className="block text-[10px] font-bold uppercase tracking-[0.06em] text-[#b9d72b]/90">
+                                {group.entries.length} artículos en esta reserva
+                              </span>
+                              <ul className="space-y-1">
+                                {group.entries.map((entry) => (
+                                  <li
+                                    key={entry.id}
+                                    className="text-sm font-bold text-white leading-snug flex items-baseline gap-1.5"
+                                  >
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#b9d72b] shrink-0 translate-y-[-1px]" />
+                                    <span className="truncate">
+                                      <span className="text-[#b9d72b] tabular-nums">
+                                        {entry.qty} ×
+                                      </span>{' '}
+                                      {getCatalogItem(entry.itemId).name}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {group.owner && (
+                            <p className="text-xs text-white/75 mt-1.5 flex items-center gap-1 truncate">
                               <User className="w-3 h-3 text-[#b9d72b] shrink-0" />
-                              {res.owner}
+                              {group.owner}
                             </p>
                           )}
                         </div>
@@ -744,86 +857,34 @@ export default function App() {
                         )}
                       </div>
 
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#264032] border border-white/15 text-xs font-semibold text-white tabular-nums">
-                          <Clock className="w-3.5 h-3.5 text-[#b9d72b]" />
-                          {res.startTime} – {res.endTime} hrs
-                        </span>
-
-                        <button
-                          type="button"
-                          onClick={() => toggleEditTime(res)}
-                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-white/80 hover:text-[#b9d72b] px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 transition-colors cursor-pointer"
-                        >
-                          <Pencil className="w-3 h-3" />
-                          {isEditing ? 'Cerrar' : 'Editar horario'}
-                        </button>
-                      </div>
-
-                      {isEditing && (
-                        <div className="bg-[#264032] border border-white/15 rounded-xl p-2.5 space-y-2">
-                          <div className="grid grid-cols-2 gap-2">
-                            <label className="block">
-                              <span className="block text-[10px] font-semibold uppercase tracking-[0.05em] text-white/65 mb-1">
-                                Inicio
-                              </span>
-                              <input
-                                type="time"
-                                value={editStart}
-                                onChange={(e) => setEditStart(e.target.value)}
-                                className="w-full bg-[#1d3226] border border-white/20 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-white focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50"
-                              />
-                            </label>
-                            <label className="block">
-                              <span className="block text-[10px] font-semibold uppercase tracking-[0.05em] text-white/65 mb-1">
-                                Término
-                              </span>
-                              <input
-                                type="time"
-                                value={editEnd}
-                                onChange={(e) => setEditEnd(e.target.value)}
-                                className="w-full bg-[#1d3226] border border-white/20 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-white focus:outline-none focus:ring-2 focus:ring-[#b9d72b]/50"
-                              />
-                            </label>
-                          </div>
-                          <div className="flex items-center justify-end gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setEditingId(null)}
-                              className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-semibold text-white/80 transition-colors cursor-pointer"
-                            >
-                              Cancelar
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleSaveEditedTime(res.id)}
-                              className="px-3 py-1.5 rounded-lg bg-[#b9d72b] hover:bg-[#c4e22e] text-[#111f16] text-[11px] font-bold transition-colors cursor-pointer"
-                            >
-                              Guardar horario
-                            </button>
-                          </div>
+                      <div className="mt-auto pt-2 space-y-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#264032] border border-white/15 text-xs font-semibold text-white tabular-nums">
+                            <Clock className="w-3.5 h-3.5 text-[#b9d72b]" />
+                            {group.startTime} – {group.endTime} hrs
+                          </span>
                         </div>
-                      )}
 
-                      <div className={`grid ${isReservado ? 'grid-cols-2' : 'grid-cols-1'} gap-2 pt-1`}>
-                        {isReservado && (
+                        <div className={`grid ${isReservado ? 'grid-cols-2' : 'grid-cols-1'} gap-2`}>
+                          {isReservado && (
+                            <button
+                              type="button"
+                              onClick={() => handleMarkGroupAsInUse(group)}
+                              className="font-display inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#4fb3d9]/20 hover:bg-[#4fb3d9]/30 border border-[#4fb3d9]/45 text-[#4fb3d9] text-[11px] font-bold uppercase tracking-[0.05em] transition-all active:scale-[0.98] cursor-pointer"
+                            >
+                              <Play className="w-3.5 h-3.5" />
+                              <span>En uso</span>
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => handleMarkAsInUse(res)}
-                            className="font-display inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#4fb3d9]/20 hover:bg-[#4fb3d9]/30 border border-[#4fb3d9]/45 text-[#4fb3d9] text-[11px] font-bold uppercase tracking-[0.05em] transition-all active:scale-[0.98] cursor-pointer"
+                            onClick={() => handleReturnGroupToAvailable(group)}
+                            className="font-display inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#8fd14f]/20 hover:bg-[#8fd14f]/30 border border-[#8fd14f]/45 text-[#8fd14f] text-[11px] font-bold uppercase tracking-[0.05em] transition-all active:scale-[0.98] cursor-pointer"
                           >
-                            <Play className="w-3.5 h-3.5" />
-                            <span>En uso</span>
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Devolver</span>
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handleReturnToAvailable(res)}
-                          className="font-display inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#8fd14f]/20 hover:bg-[#8fd14f]/30 border border-[#8fd14f]/45 text-[#8fd14f] text-[11px] font-bold uppercase tracking-[0.05em] transition-all active:scale-[0.98] cursor-pointer"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Devolver</span>
-                        </button>
+                        </div>
                       </div>
                     </article>
                   )
