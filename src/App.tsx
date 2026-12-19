@@ -42,11 +42,22 @@ interface ReservationGroup {
   entries: Reservation[]
   startTime: string
   endTime: string
-  owner?: string
+  owner: string
+  user: string
   status: Reservation['status']
 }
 
 const GROUPS_STORAGE_KEY = 'parque_neltume_reservation_groups_v1'
+
+function formatNowDateTime(): string {
+  const now = new Date()
+  const y = now.getFullYear()
+  const m = String(now.getMonth() + 1).padStart(2, '0')
+  const d = String(now.getDate()).padStart(2, '0')
+  const hh = String(now.getHours()).padStart(2, '0')
+  const mm = String(now.getMinutes()).padStart(2, '0')
+  return `${y}-${m}-${d} ${hh}:${mm}`
+}
 
 function loadGroupMap(): Record<string, string> {
   try {
@@ -64,24 +75,6 @@ function saveGroupMap(map: Record<string, string>) {
     localStorage.setItem(GROUPS_STORAGE_KEY, JSON.stringify(map))
   } catch {
     // Ignorar errores de almacenamiento local
-  }
-}
-
-const OWNER_SEPARATOR = ' | Encargado: '
-
-function encodeOwnerInfo(manager: string, userGroup: string): string {
-  return `${userGroup.trim()}${OWNER_SEPARATOR}${manager.trim()}`
-}
-
-function parseOwnerInfo(owner?: string): { manager: string; userGroup: string } {
-  if (!owner) return { manager: '', userGroup: '' }
-  const idx = owner.indexOf(OWNER_SEPARATOR)
-  if (idx === -1) {
-    return { manager: '', userGroup: owner.trim() }
-  }
-  return {
-    userGroup: owner.slice(0, idx).trim(),
-    manager: owner.slice(idx + OWNER_SEPARATOR.length).trim(),
   }
 }
 
@@ -242,7 +235,9 @@ export default function App() {
     }
 
     try {
-      const encodedOwner = encodeOwnerInfo(manager, userGroup)
+      const owner = manager.trim()
+      const user = userGroup.trim()
+      const reserveTime = formatNowDateTime()
       const createdList: Reservation[] = []
       for (const [itemId, totalQty] of totalsByItem.entries()) {
         const created = await createReservation({
@@ -250,7 +245,10 @@ export default function App() {
           qty: totalQty,
           startTime,
           endTime,
-          owner: encodedOwner,
+          owner,
+          user,
+          reserveTime,
+          returnTime: '',
         })
         createdList.push(created)
       }
@@ -364,7 +362,8 @@ export default function App() {
           entries: [res],
           startTime: res.startTime,
           endTime: res.endTime,
-          owner: res.owner,
+          owner: res.owner || '',
+          user: res.user || '',
           status: res.status,
         }
         byKey.set(key, group)
@@ -428,40 +427,19 @@ export default function App() {
     <div className="min-h-screen py-4 px-5 sm:py-6 sm:px-8 lg:px-10 xl:px-14 flex flex-col items-stretch">
       <main className="w-full max-w-none space-y-5 lg:space-y-6">
         {/* Cabecera Parque Neltume */}
-        <header className="flex items-center justify-between px-1 pb-1">
-          <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-[#264032]/90 border border-white/15 flex items-center justify-center shadow-lg shadow-black/25 shrink-0">
-              <svg
-                viewBox="0 0 40 40"
-                className="w-7 h-7"
-                fill="none"
-                xmlns="http://www.w3.org/2000/svg"
-                aria-label="Logotipo Parque Neltume"
-              >
-                <path d="M20 35V10" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" />
-                <path d="M20 28L12 20" stroke="#FFFFFF" strokeWidth="2" strokeLinecap="round" />
-                <path d="M20 28L28 20" stroke="#FFFFFF" strokeWidth="2" strokeLinecap="round" />
-                <path d="M20 21L10 12" stroke="#FFFFFF" strokeWidth="2" strokeLinecap="round" />
-                <path d="M20 21L30 12" stroke="#FFFFFF" strokeWidth="2" strokeLinecap="round" />
-                <path d="M20 14L15 8" stroke="#b9d72b" strokeWidth="2" strokeLinecap="round" />
-                <path d="M20 14L25 8" stroke="#b9d72b" strokeWidth="2" strokeLinecap="round" />
-                <path d="M16 35H24" stroke="#FFFFFF" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-            </div>
-            <div>
-              <h1 className="font-display text-base sm:text-lg font-extrabold tracking-[0.12em] text-white leading-tight uppercase">
-                Parque Neltume
-              </h1>
-              <p className="font-display text-[11px] font-semibold tracking-[0.08em] text-[#b9d72b] uppercase mt-0.5">
-                Inventario de Equipos
-              </p>
-            </div>
-          </div>
-
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#264032]/85 border border-white/15 text-[11px] font-medium text-emerald-100/90">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#b9d72b] animate-pulse" />
-            PWA
-          </span>
+        <header className="flex items-center gap-4 sm:gap-5 px-1 py-2.5 sm:py-3">
+          <img
+            src="/logo.png"
+            alt="Parque Neltume"
+            className="h-10 sm:h-12 w-auto object-contain shrink-0"
+          />
+          <span
+            className="h-7 sm:h-8 w-px bg-white/20 shrink-0"
+            aria-hidden="true"
+          />
+          <p className="font-display text-sm sm:text-base font-semibold tracking-[0.08em] text-[#b9d72b] uppercase">
+            Inventario de Equipos
+          </p>
         </header>
 
         {/* Layout Principal */}
@@ -914,9 +892,8 @@ export default function App() {
                       <tbody className="divide-y divide-white/10">
                         {paginatedReservations.map((group) => {
                           const isReservado = group.status === 'reservado'
-                          const { manager: resManager, userGroup: resUserGroup } = parseOwnerInfo(
-                            group.owner
-                          )
+                          const resManager = (group.owner || '').trim()
+                          const resUserGroup = (group.user || '').trim()
 
                           return (
                             <tr
@@ -1022,9 +999,8 @@ export default function App() {
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3.5 items-stretch">
                 {paginatedReservations.map((group) => {
                   const isReservado = group.status === 'reservado'
-                  const { manager: resManager, userGroup: resUserGroup } = parseOwnerInfo(
-                    group.owner
-                  )
+                  const resManager = (group.owner || '').trim()
+                  const resUserGroup = (group.user || '').trim()
 
                   return (
                     <article

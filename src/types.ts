@@ -14,8 +14,11 @@ export interface Reservation {
   qty: number
   startTime: string
   endTime: string
-  owner: string
   status: ReservationStatus
+  owner: string
+  user: string
+  reserveTime: string
+  returnTime: string
 }
 
 export interface ToastMessage {
