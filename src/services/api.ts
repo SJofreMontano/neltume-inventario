@@ -11,35 +11,14 @@ export const DEFAULT_CATALOG: CatalogItem[] = [
   { id: 'cascos-blancos', name: 'Cascos blancos', total: 32 },
 ]
 
-export const INITIAL_RESERVATIONS: Reservation[] = [
-  {
-    id: 'res-demo-1',
-    itemId: 'arneses-rojos',
-    qty: 4,
-    startTime: '10:00',
-    endTime: '12:00',
-    owner: 'Grupo Sendero Salto',
-    status: 'reservado',
-  },
-  {
-    id: 'res-demo-2',
-    itemId: 'cascos-blancos',
-    qty: 6,
-    startTime: '11:30',
-    endTime: '13:30',
-    owner: 'Guía Juan Pérez',
-    status: 'enUso',
-  },
-]
-
 function loadLocalReservations(): Reservation[] {
   try {
     const raw = localStorage.getItem(RESERVATIONS_KEY)
-    if (!raw) return INITIAL_RESERVATIONS.map((r) => ({ ...r }))
+    if (!raw) return []
     const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed : INITIAL_RESERVATIONS.map((r) => ({ ...r }))
+    return Array.isArray(parsed) ? parsed : []
   } catch {
-    return INITIAL_RESERVATIONS.map((r) => ({ ...r }))
+    return []
   }
 }
 
